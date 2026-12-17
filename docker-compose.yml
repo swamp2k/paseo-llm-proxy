@@ -1,0 +1,19 @@
+services:
+  paseo-llm-proxy:
+    build: .
+    container_name: paseo-llm-proxy
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      PASEO_HOST: ${PASEO_HOST:-http://host.docker.internal:6767}
+      PASEO_PASSWORD: ${PASEO_PASSWORD:-}
+      DEFAULT_PASEO_MODEL: ${DEFAULT_PASEO_MODEL:-antigravity}
+      MODEL_ALIASES: ${MODEL_ALIASES:-{}}
+      PROXY_API_KEY: ${PROXY_API_KEY:?PROXY_API_KEY must be set}
+      APP_API_KEYS: ${APP_API_KEYS:-}
+      MAX_CONCURRENT: ${MAX_CONCURRENT:-3}
+      RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-30}
+      REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-120000}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
