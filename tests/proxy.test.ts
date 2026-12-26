@@ -87,6 +87,7 @@ describe('paseo-llm-proxy', () => {
     expect(okRes.json()).toMatchObject({
       ok: true,
       paseo: { ok: true, providers: ['antigravity', 'claude'] },
+      capabilities: { vision: true },
     });
     await okApp.close();
 
@@ -316,6 +317,109 @@ describe('paseo-llm-proxy', () => {
     });
     expect(r3.statusCode).toBe(429);
     expect(r3.headers['retry-after']).toBeDefined();
+    await app.close();
+  });
+
+  it('passes Anthropic top-level and nested tool_result base64 images to Paseo and sets X-Paseo-Vision', async () => {
+    const config = makeTestConfig();
+    const captured: Array<{ prompt?: string; images?: Array<{ data: string; mimeType: string }> }> = [];
+    const mock = makeMockFactory({
+      replyText: 'I can see element [2] is the Search button.',
+      onCreate: (args) => {
+        captured.push(args as { prompt?: string; images?: Array<{ data: string; mimeType: string }> });
+      },
+    });
+    const app = await createProxyServer({
+      config,
+      bridge: new PaseoBridge(config, mock.factory),
+      logger: false,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { 'x-api-key': 'pcwatch-key' },
+      payload: {
+        model: 'antigravity/gemini-4-hydrogen',
+        max_tokens: 512,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'UE5HMQ==' } },
+              { type: 'text', text: 'Look at this first screenshot' },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'toolu_b1', name: 'browser_open', input: { url: 'https://example.com' } }],
+          },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'toolu_b1',
+                content: [
+                  { type: 'text', text: 'Loaded Example Domain' },
+                  { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'SlBFRzI=' } },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['x-paseo-vision']).toBe('1');
+    expect(captured[0]?.images).toEqual([
+      { data: 'UE5HMQ==', mimeType: 'image/png' },
+      { data: 'SlBFRzI=', mimeType: 'image/jpeg' },
+    ]);
+    expect(captured[0]?.prompt).toContain('[Image #1 attached below]');
+    expect(captured[0]?.prompt).toContain('[Image #2 attached below]');
+    expect(captured[0]?.prompt).toContain('Images [Image #1]..[Image #2]');
+    await app.close();
+  });
+
+  it('passes OpenAI data-URL images and caps total attached images at the latest 4', async () => {
+    const config = makeTestConfig();
+    let captured: { prompt?: string; images?: Array<{ data: string; mimeType: string }> } | undefined;
+    const mock = makeMockFactory({
+      replyText: 'Saw latest images.',
+      onCreate: (args) => {
+        captured = args as { prompt?: string; images?: Array<{ data: string; mimeType: string }> };
+      },
+    });
+    const app = await createProxyServer({
+      config,
+      bridge: new PaseoBridge(config, mock.factory),
+      logger: false,
+    });
+
+    const parts = [1, 2, 3, 4, 5, 6].map((n) => ({
+      type: 'image_url',
+      image_url: { url: `data:image/jpeg;base64,${Buffer.from(`img${n}`).toString('base64')}` },
+    }));
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { authorization: 'Bearer super-secret' },
+      payload: {
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Compare' }, ...parts] }],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['x-paseo-vision']).toBe('1');
+    expect(captured?.images).toHaveLength(4);
+    expect(captured?.images?.[0]?.data).toBe(Buffer.from('img3').toString('base64'));
+    expect(captured?.images?.[3]?.data).toBe(Buffer.from('img6').toString('base64'));
+    expect(captured?.prompt).toContain('[Earlier image omitted]');
+    expect(captured?.prompt).toContain('[Image #1 attached below]');
+    expect(captured?.prompt).toContain('[Image #4 attached below]');
     await app.close();
   });
 });

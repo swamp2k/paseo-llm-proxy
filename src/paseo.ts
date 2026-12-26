@@ -37,6 +37,7 @@ export interface PaseoClientLike {
       cwd: string;
       title?: string;
       prompt?: string;
+      images?: Array<{ data: string; mimeType: string }>;
       background?: boolean;
       labels?: Record<string, string>;
     }): Promise<PaseoAgentHandleLike>;
@@ -120,6 +121,7 @@ async function resolvePaseoProviderModel(client: PaseoClientLike, rawProviderMod
 
 export interface PaseoCompletionRequest {
   prompt: string;
+  images?: Array<{ data: string; mimeType: string }>;
   requestedModel?: string;
   appName: string;
   timeoutMs?: number;
@@ -240,6 +242,7 @@ export class PaseoBridge {
         cwd: '/tmp',
         title: `Proxy (${req.appName})`,
         prompt: req.prompt,
+        ...(req.images && req.images.length > 0 ? { images: req.images } : {}),
         background: true,
         labels: { 'paseo-llm-proxy.app': req.appName },
       });

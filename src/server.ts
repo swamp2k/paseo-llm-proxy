@@ -36,7 +36,7 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
 
   const app = Fastify({
     logger: options.logger ?? true,
-    bodyLimit: 10 * 1024 * 1024, // 10 MB for large log dumps
+    bodyLimit: 20 * 1024 * 1024, // 20 MB for large log dumps & inline base64 screenshots
   });
 
   await app.register(cors, { origin: true });
@@ -49,6 +49,7 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
       ok: health.ok,
       paseo: health,
       defaultModel: config.defaultPaseoModel,
+      capabilities: { vision: true },
       concurrency: semaphore.stats,
     });
   });
@@ -134,6 +135,7 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
     try {
       const result = await bridge.complete({
         prompt,
+        images: normalized.images,
         requestedModel,
         appName,
       });
@@ -157,6 +159,9 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
       reply
         .header('X-Paseo-Resolved-Model', result.resolvedModel)
         .header('X-Paseo-Duration-Ms', String(result.durationMs));
+      if (normalized.images.length > 0) {
+        reply.header('X-Paseo-Vision', '1');
+      }
 
       if (stream) {
         reply
@@ -258,6 +263,7 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
     try {
       const result = await bridge.complete({
         prompt,
+        images: normalized.images,
         requestedModel,
         appName,
       });
@@ -284,6 +290,9 @@ export async function createProxyServer(options: ProxyServerOptions): Promise<Fa
       reply
         .header('X-Paseo-Resolved-Model', result.resolvedModel)
         .header('X-Paseo-Duration-Ms', String(result.durationMs));
+      if (normalized.images.length > 0) {
+        reply.header('X-Paseo-Vision', '1');
+      }
 
       return reply.send({
         id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,

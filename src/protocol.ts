@@ -12,6 +12,11 @@ export interface NormalizedToolCall {
   arguments: Record<string, unknown>;
 }
 
+export interface NormalizedImage {
+  data: string;
+  mimeType: string;
+}
+
 export interface NormalizedMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   text: string;
@@ -25,11 +30,103 @@ export interface ParsedModelOutput {
   toolCalls: NormalizedToolCall[];
 }
 
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const MAX_SINGLE_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_IMAGES = 4;
+
+interface CollectedImageCandidate {
+  token: string;
+  data: string;
+  mimeType: string;
+  approxBytes: number;
+}
+
+function estimateBase64Bytes(b64: string): number {
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+class ImageCollector {
+  private candidates: CollectedImageCandidate[] = [];
+
+  addBase64(mimeTypeRaw: unknown, dataRaw: unknown): string {
+    const mimeType = typeof mimeTypeRaw === 'string' ? mimeTypeRaw.trim().toLowerCase() : '';
+    const data = typeof dataRaw === 'string' ? dataRaw.replace(/\s+/g, '') : '';
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType) || !data) {
+      return '[Unsupported or empty image attachment omitted]';
+    }
+    const approxBytes = estimateBase64Bytes(data);
+    if (approxBytes === 0 || approxBytes > MAX_SINGLE_IMAGE_BYTES) {
+      return '[Image attachment omitted: exceeds 6 MB limit]';
+    }
+    const token = `[[__PASEO_IMG_${this.candidates.length}__]]`;
+    this.candidates.push({ token, data, mimeType, approxBytes });
+    return token;
+  }
+
+  addDataUrl(urlRaw: unknown): string {
+    if (typeof urlRaw !== 'string') return '[Invalid image attachment omitted]';
+    const trimmed = urlRaw.trim();
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(trimmed);
+    if (match) {
+      return this.addBase64(match[1], match[2]);
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return `[Image URL: ${trimmed}]`;
+    }
+    return '[Unsupported image attachment omitted]';
+  }
+
+  finalize(system: string, messages: NormalizedMessage[]): {
+    system: string;
+    messages: NormalizedMessage[];
+    images: NormalizedImage[];
+  } {
+    if (this.candidates.length === 0) {
+      return { system, messages, images: [] };
+    }
+
+    // Keep the most recent images up to MAX_IMAGES and MAX_TOTAL_IMAGE_BYTES
+    const keptSet = new Set<string>();
+    const keptRev: CollectedImageCandidate[] = [];
+    let totalBytes = 0;
+    for (let i = this.candidates.length - 1; i >= 0; i -= 1) {
+      const c = this.candidates[i]!;
+      if (keptRev.length >= MAX_IMAGES) continue;
+      if (totalBytes + c.approxBytes > MAX_TOTAL_IMAGE_BYTES) continue;
+      totalBytes += c.approxBytes;
+      keptSet.add(c.token);
+      keptRev.push(c);
+    }
+
+    const kept = keptRev.reverse();
+    const replacements = new Map<string, string>();
+    kept.forEach((c, idx) => {
+      replacements.set(c.token, `[Image #${idx + 1} attached below]`);
+    });
+    for (const c of this.candidates) {
+      if (!keptSet.has(c.token)) {
+        replacements.set(c.token, '[Earlier image omitted]');
+      }
+    }
+
+    const replaceTokens = (str: string): string =>
+      str.replace(/\[\[__PASEO_IMG_\d+__\]\]/g, (m) => replacements.get(m) ?? '[Earlier image omitted]');
+
+    return {
+      system: replaceTokens(system),
+      messages: messages.map((m) => ({ ...m, text: replaceTokens(m.text) })),
+      images: kept.map(({ data, mimeType }) => ({ data, mimeType })),
+    };
+  }
+}
+
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-function flattenContent(content: unknown): string {
+function flattenContent(content: unknown, collector?: ImageCollector): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
 
@@ -39,8 +136,29 @@ function flattenContent(content: unknown): string {
     const b = block as Record<string, unknown>;
     if (b.type === 'text' && typeof b.text === 'string') {
       parts.push(b.text);
-    } else if (b.type === 'image_url' || b.type === 'image') {
-      parts.push('[Image attachment omitted by text-only Paseo proxy]');
+    } else if (b.type === 'image_url') {
+      const imageUrl =
+        typeof b.image_url === 'string'
+          ? b.image_url
+          : (b.image_url as Record<string, unknown> | undefined)?.url;
+      parts.push(collector ? collector.addDataUrl(imageUrl) : '[Image attachment omitted]');
+    } else if (b.type === 'image') {
+      if (collector && b.source && typeof b.source === 'object') {
+        const src = b.source as Record<string, unknown>;
+        if (src.type === 'base64') {
+          parts.push(collector.addBase64(src.media_type, src.data));
+        } else if (src.type === 'url' && typeof src.url === 'string') {
+          parts.push(collector.addDataUrl(src.url));
+        } else {
+          parts.push('[Unsupported image attachment omitted]');
+        }
+      } else if (collector && typeof b.image_url === 'string') {
+        parts.push(collector.addDataUrl(b.image_url));
+      } else if (collector && typeof b.data === 'string') {
+        parts.push(collector.addBase64(b.mimeType ?? b.media_type, b.data));
+      } else {
+        parts.push('[Image attachment omitted]');
+      }
     }
   }
   return parts.join('\n').trim();
@@ -54,10 +172,12 @@ export function normalizeOpenAiRequest(body: Record<string, unknown>): {
   messages: NormalizedMessage[];
   tools: NormalizedTool[];
   jsonMode: boolean;
+  images: NormalizedImage[];
 } {
   const rawMessages = Array.isArray(body.messages) ? body.messages : [];
   const systemParts: string[] = [];
   const messages: NormalizedMessage[] = [];
+  const collector = new ImageCollector();
 
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== 'object') continue;
@@ -74,7 +194,7 @@ export function normalizeOpenAiRequest(body: Record<string, unknown>): {
       messages.push({
         role: 'tool',
         toolCallId: typeof m.tool_call_id === 'string' ? m.tool_call_id : 'tool_call',
-        text: flattenContent(m.content),
+        text: flattenContent(m.content, collector),
       });
       continue;
     }
@@ -115,7 +235,7 @@ export function normalizeOpenAiRequest(body: Record<string, unknown>): {
 
     messages.push({
       role: 'user',
-      text: flattenContent(m.content),
+      text: flattenContent(m.content, collector),
     });
   }
 
@@ -139,8 +259,9 @@ export function normalizeOpenAiRequest(body: Record<string, unknown>): {
 
   const responseFormat = body.response_format as Record<string, unknown> | undefined;
   const jsonMode = responseFormat?.type === 'json_object' || responseFormat?.type === 'json_schema';
+  const finalized = collector.finalize(systemParts.join('\n\n'), messages);
 
-  return { system: systemParts.join('\n\n'), messages, tools, jsonMode };
+  return { system: finalized.system, messages: finalized.messages, tools, jsonMode, images: finalized.images };
 }
 
 /**
@@ -151,10 +272,12 @@ export function normalizeAnthropicRequest(body: Record<string, unknown>): {
   messages: NormalizedMessage[];
   tools: NormalizedTool[];
   jsonMode: boolean;
+  images: NormalizedImage[];
 } {
   const system = flattenContent(body.system);
   const rawMessages = Array.isArray(body.messages) ? body.messages : [];
   const messages: NormalizedMessage[] = [];
+  const collector = new ImageCollector();
 
   for (const raw of rawMessages) {
     if (!raw || typeof raw !== 'object') continue;
@@ -175,7 +298,7 @@ export function normalizeAnthropicRequest(body: Record<string, unknown>): {
         const b = block as Record<string, unknown>;
         if (b.type === 'tool_result') {
           const contentStr =
-            typeof b.content === 'string' ? b.content : flattenContent(b.content);
+            typeof b.content === 'string' ? b.content : flattenContent(b.content, collector);
           messages.push({
             role: 'tool',
             toolCallId: typeof b.tool_use_id === 'string' ? b.tool_use_id : 'tool_use',
@@ -185,7 +308,14 @@ export function normalizeAnthropicRequest(body: Record<string, unknown>): {
         } else if (b.type === 'text' && typeof b.text === 'string') {
           textParts.push(b.text);
         } else if (b.type === 'image') {
-          textParts.push('[Image attachment omitted by text-only Paseo proxy]');
+          const src = b.source as Record<string, unknown> | undefined;
+          if (src && src.type === 'base64') {
+            textParts.push(collector.addBase64(src.media_type, src.data));
+          } else if (src && src.type === 'url' && typeof src.url === 'string') {
+            textParts.push(collector.addDataUrl(src.url));
+          } else {
+            textParts.push('[Unsupported image attachment omitted]');
+          }
         }
       }
       if (textParts.length) {
@@ -230,7 +360,8 @@ export function normalizeAnthropicRequest(body: Record<string, unknown>): {
     }
   }
 
-  return { system, messages, tools, jsonMode: false };
+  const finalized = collector.finalize(system, messages);
+  return { system: finalized.system, messages: finalized.messages, tools, jsonMode: false, images: finalized.images };
 }
 
 /**
@@ -241,8 +372,9 @@ export function buildPaseoPrompt(params: {
   messages: NormalizedMessage[];
   tools: NormalizedTool[];
   jsonMode: boolean;
+  images?: NormalizedImage[];
 }): string {
-  const { system, messages, tools, jsonMode } = params;
+  const { system, messages, tools, jsonMode, images } = params;
   const sections: string[] = [];
 
   const guardrails = [
@@ -250,6 +382,11 @@ export function buildPaseoPrompt(params: {
     'Do NOT invoke any local shell, file, browser, or coding-agent tools.',
     'Respond directly based ONLY on the instructions and conversation below.',
   ];
+  if (images && images.length > 0) {
+    guardrails.push(
+      `Images [Image #1]..[Image #${images.length}] referenced in the conversation are attached directly to this prompt. Inspect them visually to answer or choose the next tool call.`,
+    );
+  }
   if (jsonMode && tools.length === 0) {
     guardrails.push('Reply ONLY with a valid JSON object (no markdown fences or surrounding commentary).');
   }
